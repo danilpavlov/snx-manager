@@ -193,7 +193,14 @@ pub async fn login() -> Result<()> {
         "mkfifo failed"
     );
     let result = async {
-        let mut child = Command::new("snxctl")
+        // Noninteractive SSH shells often omit ~/.local/bin from PATH.
+        let sibling = std::env::current_exe()?.with_file_name("snxctl");
+        let binary = if sibling.is_file() {
+            sibling.as_path()
+        } else {
+            Path::new("snxctl")
+        };
+        let mut child = Command::new(binary)
             .args(["--config-file", &path, "connect"])
             .kill_on_drop(true)
             .spawn()?;
