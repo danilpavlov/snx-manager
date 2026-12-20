@@ -58,7 +58,16 @@ impl Telegram {
             .json(&data)
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Telegram transport unavailable"))?;
+            .map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "timed out"
+                } else if e.is_connect() {
+                    "connection failed"
+                } else {
+                    "transport interrupted"
+                };
+                anyhow::anyhow!("Telegram {method} {reason}")
+            })?;
         ensure!(
             r.status().is_success(),
             "Telegram {} returned {}",
@@ -87,9 +96,25 @@ impl Telegram {
     }
     pub async fn poll(&self, app: Shared) -> Result<()> {
         let mut offset = 0;
+        let mut ready = false;
         loop {
-            let updates=match self.call("getUpdates",json!({"offset":offset,"timeout":25,"allowed_updates":["message","callback_query"]})).await{
-                Ok(v)=>v,Err(e)=>{eprintln!("{e}");sleep(Duration::from_secs(5)).await;continue}
+            // Some networks close idle HTTPS requests after 20 seconds.
+            let request =
+                json!({"offset":offset,"timeout":8,"allowed_updates":["message","callback_query"]});
+            let updates = match self.call("getUpdates", request).await {
+                Ok(v) => {
+                    if !ready {
+                        eprintln!("Telegram polling established");
+                        ready = true;
+                    }
+                    v
+                }
+                Err(e) => {
+                    ready = false;
+                    eprintln!("{e}");
+                    sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
             };
             for u in updates.as_array().context("invalid update list")? {
                 let Some(uid) = u["update_id"].as_i64() else {
@@ -113,6 +138,8 @@ impl Telegram {
                     {
                         continue;
                     }
+                    // A first owner message makes a previously unavailable chat reachable.
+                    db.db.execute("UPDATE notifications SET retry_at=?1 WHERE sent_at IS NULL AND retry_at>?1",[now()])?;
                     let result = db.command(text, Some(uid));
                     db.prune_revoked()?;
                     result.unwrap_or_else(|e| Answer::text(format!("Request failed: {e}")))
@@ -182,6 +209,10 @@ async fn fake_api_delivers_and_acknowledges() {
     let store = Store::new(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
     let token = store.add("pi").unwrap();
     store.enroll(&token, b"fp").unwrap();
+    store
+        .db
+        .execute("UPDATE notifications SET retry_at=?1", [now() + 240])
+        .unwrap();
     let db = Arc::new(Mutex::new(store));
     tokio::select! {
         _=tg.poll(db.clone())=>panic!(),
