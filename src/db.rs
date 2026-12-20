@@ -5,11 +5,13 @@ use std::{collections::HashMap, fs, time::Instant};
 use tokio::sync::mpsc;
 
 pub struct Session {
+    pub headless: bool,
     pub generation: String,
     pub tx: mpsc::Sender<Packet>,
     pub last: Instant,
 }
 pub struct Store {
+    vault_key: std::path::PathBuf,
     pub db: Connection,
     pub sessions: HashMap<String, Session>,
     pub seen: HashMap<String, Instant>,
@@ -145,7 +147,12 @@ impl Store {
             "UPDATE commands SET phase='unknown' WHERE phase IN ('pending','accepted')",
             [],
         )?;
-        db.execute("UPDATE workers SET pending_login=0", [])?;
+        // Old queued instructions for expired local logins must never be delivered.
+        db.execute(
+            "DELETE FROM notifications WHERE sent_at IS NULL AND event_id IN
+                    (SELECT id FROM events WHERE kind LIKE 'Run snx-manager %')",
+            [],
+        )?;
         let mut seen = HashMap::new();
         for w in db
             .prepare("SELECT id FROM workers WHERE reachability='online' AND revoked_at IS NULL")?
@@ -154,6 +161,9 @@ impl Store {
             seen.insert(w?, Instant::now());
         }
         Ok(Self {
+            vault_key: std::env::var_os("SNX_VAULT_KEY_FILE")
+                .map(Into::into)
+                .unwrap_or_else(|| "vault.key".into()),
             db,
             sessions: HashMap::new(),
             seen,
@@ -232,7 +242,7 @@ impl Store {
         let mut resend = false;
         match p.frame {
             Frame::Status(r) => {
-                let (reach,last,daemon,rev,err,pending):(String,String,Option<String>,i64,Option<String>,bool)=tx.query_row("SELECT reachability,last_vpn,daemon,desired_revision,config_error,pending_login FROM workers WHERE id=?1",[w],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+                let (reach,last,daemon,rev,err):(String,String,Option<String>,i64,Option<String>)=tx.query_row("SELECT reachability,last_vpn,daemon,desired_revision,config_error FROM workers WHERE id=?1",[w],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
                 let vpn = r.vpn.label();
                 let d = if r.vpn == Vpn::Unknown {
                     "unavailable"
@@ -265,14 +275,6 @@ impl Store {
                         dropped || matches!(r.vpn, Vpn::AwaitingMfa | Vpn::Connected),
                     )?;
                 }
-                if r.pending_login && !pending {
-                    event(
-                        &tx,
-                        w,
-                        "Run snx-manager login on this worker within 120s",
-                        true,
-                    )?;
-                }
                 if rejected && err.is_none() {
                     event(&tx, w, "configuration rejected", true)?;
                 }
@@ -288,16 +290,31 @@ impl Store {
                 if reconnect && err.as_deref() != error {
                     event(&tx, w, "reconnect required", true)?;
                 }
-                tx.execute("UPDATE workers SET reachability='online',last_seen=?1,last_vpn=?2,daemon=?3,installed_revision=?4,active_revision=?5,config_error=?6,pending_login=?7 WHERE id=?8",params![now(),vpn,d,r.installed,r.active,error,r.pending_login,w])?;
+                tx.execute("UPDATE workers SET reachability='online',last_seen=?1,last_vpn=?2,daemon=?3,installed_revision=?4,active_revision=?5,config_error=?6 WHERE id=?7",params![now(),vpn,d,r.installed,r.active,error,w])?;
                 resend = r.installed != Some(rev) && !rejected;
                 self.seen.insert(w.to_string(), Instant::now());
                 self.sessions.get_mut(w).unwrap().last = Instant::now();
             }
-            Frame::Result { phase } => {
+            Frame::Result { phase, reason } => {
                 let cid = p.reply_to.context("missing reply")?.to_string();
-                let action:Option<String>=tx.query_row("UPDATE commands SET phase=?1 WHERE id=?2 AND worker_id=?3 AND phase IN ('pending','accepted') AND phase!=?1 RETURNING action",params![phase.label(),cid,w],|r|r.get(0)).optional()?;
+                let description = reason
+                    .filter(|_| phase == Phase::Failed)
+                    .map(Failure::description);
+                let action: Option<String> = tx
+                    .query_row(
+                        "UPDATE commands SET phase=?1, reason=?4 WHERE id=?2 AND worker_id=?3
+                     AND phase IN ('pending','accepted') AND phase!=?1 RETURNING action",
+                        params![phase.label(), cid, w, description],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 if let Some(a) = action {
-                    event(&tx, w, &format!("{a} {}", phase.label()), true)?;
+                    let mut message = format!("{a} {}", phase.label());
+                    if let Some(detail) = description {
+                        message.push_str(" · ");
+                        message.push_str(detail);
+                    }
+                    event(&tx, w, &message, true)?;
                 }
             }
             Frame::Shutdown => {
@@ -345,7 +362,16 @@ impl Store {
     }
     fn status(&self) -> Result<Answer> {
         let mut a = Answer::text("SNX Manager");
-        let mut stmt=self.db.prepare("SELECT name,reachability,last_vpn,last_seen,desired_revision,installed_revision,active_revision,config_error,pending_login,approved FROM workers WHERE revoked_at IS NULL ORDER BY name")?;
+        let provisioned: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vault WHERE account='shared')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !provisioned {
+            a.text
+                .push_str("\nShared VPN password missing on the master.");
+        }
+        let mut stmt=self.db.prepare("SELECT name,reachability,last_vpn,last_seen,desired_revision,installed_revision,active_revision,config_error,approved FROM workers WHERE revoked_at IS NULL ORDER BY name")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let w: String = r.get(0)?;
@@ -363,12 +389,7 @@ impl Store {
                     .unwrap_or("-".into())
             };
             let err = r.get::<_, Option<String>>(7)?.unwrap_or_default();
-            let pending = if online && r.get::<_, bool>(8)? {
-                " · login requested"
-            } else {
-                ""
-            };
-            let approved = if r.get::<_, bool>(9)? {
+            let approved = if r.get::<_, bool>(8)? {
                 ""
             } else {
                 " · vault locked"
@@ -379,7 +400,7 @@ impl Store {
                 &reach
             };
             a.text += &format!(
-                "\n{w} · {state} · VPN {vpn}{pending}{approved}\nLast seen {seen} · desired/installed/active {}/{}/{} {err}",
+                "\n{w} · {state} · VPN {vpn}{approved}\nLast seen {seen} · desired/installed/active {}/{}/{} {err}",
                 rev(4),
                 rev(5),
                 rev(6)
@@ -404,6 +425,10 @@ impl Store {
         let mut password = None;
         if action == Action::Connect {
             ensure!(
+                s.headless,
+                "This worker needs an agent update for remote connections"
+            );
+            ensure!(
                 Some(rev) == installed && vpn == "disconnected",
                 "Worker must be disconnected and synchronized"
             );
@@ -415,19 +440,14 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(b) = secret {
-                ensure!(
-                    approved,
-                    "Approve the worker certificate locally before using the vault"
-                );
-                password = Some(crypto::open(
-                    &fs::read(
-                        std::env::var_os("SNX_VAULT_KEY_FILE")
-                            .unwrap_or_else(|| "vault.key".into()),
-                    )?,
-                    b,
-                )?);
-            }
+            let b = secret.context(
+                "Set the shared VPN password once on the master using snx-manager password",
+            )?;
+            ensure!(
+                approved,
+                "Approve the worker certificate locally before using the vault"
+            );
+            password = Some(crypto::open(&fs::read(&self.vault_key)?, b)?);
         }
         let expires_at = now() + if action == Action::Connect { 120 } else { 15 };
         let packet = Packet::new(Frame::Command {
@@ -452,13 +472,7 @@ impl Store {
                     !pass.is_empty() && pass.len() <= 4096,
                     "Invalid password length"
                 );
-                let sealed = crypto::seal(
-                    &fs::read(
-                        std::env::var_os("SNX_VAULT_KEY_FILE")
-                            .unwrap_or_else(|| "vault.key".into()),
-                    )?,
-                    &pass,
-                )?;
+                let sealed = crypto::seal(&fs::read(&self.vault_key)?, &pass)?;
                 pass.zeroize();
                 self.db.execute(
                     "INSERT OR REPLACE INTO vault VALUES('shared',1,?1,?2)",
@@ -572,6 +586,7 @@ mod tests {
             b"peer",
             "linux",
             Session {
+                headless: true,
                 tx,
                 generation: "current".into(),
                 last: Instant::now(),
@@ -589,7 +604,6 @@ mod tests {
                 installed: Some(1),
                 active: None,
                 rejected: None,
-                pending_login: false,
             })),
         )
         .unwrap();
@@ -619,6 +633,7 @@ mod tests {
             b"peer",
             "linux",
             Session {
+                headless: true,
                 tx,
                 generation: "current".into(),
                 last: Instant::now(),
@@ -675,19 +690,59 @@ mod tests {
         report(&mut d, Vpn::Disconnected);
         report(&mut d, Vpn::Disconnected);
         assert_eq!(count(&d, "VPN dropped"), 1);
-        d.command("connect pi", None).unwrap();
-        assert!(matches!(
-            rx.try_recv().unwrap().frame,
-            Frame::Command {
-                action: Action::Connect,
-                ..
-            }
-        ));
+        let err = d.command("connect pi", None).err().unwrap();
+        assert!(err.to_string().contains("shared VPN password"));
+        assert!(rx.try_recv().is_err());
+        d.db.execute("INSERT INTO vault VALUES('shared',1,x'00',0)", [])
+            .unwrap();
+        let err = d.command("connect pi", None).err().unwrap();
+        assert!(err.to_string().contains("Approve"));
+        assert!(rx.try_recv().is_err());
         d.command("revoke pi", None).unwrap();
         d.prune_revoked().unwrap();
         assert!(!d.current("pi", "current"));
         assert!(d.command("connect pi", None).is_err());
     }
+    #[test]
+    fn owner_confirmation_starts_one_approved_connect_and_reports_errors() {
+        let mut d = db();
+        let mut rx = session(&mut d);
+        rx.try_recv().unwrap();
+        report(&mut d, Vpn::Disconnected);
+        d.vault_key = std::env::temp_dir().join(id());
+        fs::write(&d.vault_key, crypto::random()).unwrap();
+        d.control(Control::Password("synthetic-value".into()))
+            .unwrap();
+        d.command("approve pi 70656572", None).unwrap();
+        let confirm = d
+            .command("/connect pi", Some(21))
+            .unwrap()
+            .buttons
+            .remove(0)
+            .1;
+        assert!(rx.try_recv().is_err());
+        d.command(&confirm, Some(22)).unwrap();
+        fs::remove_file(&d.vault_key).unwrap();
+        assert!(d.command(&confirm, Some(23)).is_err());
+        let cmd = rx.try_recv().unwrap();
+        assert!(
+            matches!(cmd.frame,Frame::Command{action:Action::Connect, password:Some(ref pass),..} if pass=="synthetic-value")
+        );
+        assert!(rx.try_recv().is_err());
+        d.receive("pi", "current", Packet::result(cmd.id, Phase::Accepted))
+            .unwrap();
+        d.receive(
+            "pi",
+            "current",
+            Packet::failed(cmd.id, Failure::Interactive),
+        )
+        .unwrap();
+        let history = d.command("history", None).unwrap().text;
+        assert!(history.contains("interactive authentication"));
+        assert!(!history.contains("synthetic-value"));
+        assert!(!history.contains("snx-manager login"));
+    }
+
     #[test]
     fn expired_enrollment_and_stale_preview() {
         let d = db();

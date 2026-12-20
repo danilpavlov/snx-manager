@@ -12,7 +12,7 @@ cargo test --locked
 bash tests/smoke.sh target/release/snx-manager
 ```
 
-The smoke test needs free loopback ports 9443 and 9444. It uses a temporary CA, local database and disabled Telegram transport. It never requests a VPN connection.
+The smoke test needs free loopback ports 9443 and 9444. It uses a temporary CA, local database and disabled Telegram transport. It never requests a VPN connection. On a worker with an idle snx-rs daemon, run `python3 tests/login.py target/release/snx-manager` to verify the command path using a substitute snxctl and synthetic credentials.
 
 ## Master on a Linux LAN
 
@@ -36,7 +36,7 @@ docker compose up -d --build
 ./snx-manager --state state password
 ```
 
-Send /start to your bot privately. Use one polling process for a given bot. The password command prompts twice and replaces the shared password. Without a stored password, snxctl prompts in the worker terminal. The vault key lives outside SQLite. Back up the key separately from the database, and protect the private CA. Stop the master before copying its entire state directory including SQLite WAL files. Restore with the same keys, owner and file permissions.
+Send /start to your bot privately. Use one polling process for a given bot. The password command prompts twice and replaces the shared password. Set it once before using /connect. An empty vault causes the master to reject a connection request immediately. The vault key lives outside SQLite. Back up the key separately from the database, and protect the private CA. Stop the master before copying its entire state directory including SQLite WAL files. Restore with the same keys, owner and file permissions.
 
 ## Enroll a worker
 
@@ -77,10 +77,10 @@ launchctl bootstrap "gui/$(id -u)" "$p"
 | /config all tunnel ipsec | Preview a fleet change and confirm within 60 seconds |
 | /config laptop transport udp | Override a setting on one worker |
 | /config laptop transport inherit | Remove the override |
-| /connect laptop | Request login and run snx-manager login on the worker within 120 seconds |
+| /connect laptop | Confirm in Telegram to start snxctl directly on the worker |
 | /disconnect laptop | Disconnect through the local daemon after confirmation |
 
-The same actions are available with snx-manager --state state admin on the master. Local commands take effect without Telegram confirmation. The agent passes the selected profile to snxctl through a private FIFO when you run login. Complete MFA at its terminal. The bot reports authentication state. It does not retrieve or forward OTPs.
+The same actions are available with snx-manager --state state admin on the master. Local commands take effect without Telegram confirmation. The worker starts snxctl with the selected profile and the shared password on an anonymous pipe. No worker shell or SSH session is required. The bot reports success only after the daemon reports a connected tunnel. The 120-second limit bounds the connection attempt. Interactive prompts, including typed OTP challenges, cannot complete unattended. Use a corporate authentication profile that supports unattended or out-of-band approval. Telegram receives status and fixed error messages only.
 
 Supported settings are gateway (a local profile alias), tunnel (ssl or ipsec) and transport (auto, udp, tcpt, or Linux kernel). Changes are sent immediately. Active tunnels keep their existing settings until manually reconnected. An unreachable worker catches up on return. A management reconnect never triggers a VPN connection. Missing heartbeats for 30 seconds produce one alert and recovery produces one more. The master cannot alert about its own outage.
 

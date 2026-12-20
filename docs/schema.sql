@@ -7,7 +7,6 @@ CREATE TABLE workers (
     name TEXT UNIQUE NOT NULL,
     cert_fingerprint BLOB UNIQUE,
     approved INTEGER NOT NULL DEFAULT 0,
-    pending_login INTEGER NOT NULL DEFAULT 0,
     platform TEXT CHECK (platform IN ('linux','macos')),
     revoked_at INTEGER,
     last_seen INTEGER,

@@ -16,12 +16,12 @@ Upgrade GET /v1/agent over mutual TLS on 9444. Match the certificate to an enrol
 
 | Frame | Sender | Semantics |
 | --- | --- | --- |
-| hello | Agent | os and version within ten seconds |
+| hello | Agent | os, version and headless capability within ten seconds |
 | welcome | Master | heartbeat_seconds and timeout_seconds |
 | snapshot | Master | Full revision and settings at every handshake, edit and mismatch |
-| status | Agent | vpn, installed, active, rejected and pending_login every ten seconds and on transitions. A non-null rejected revision signals a failed installation |
-| command | Master | action, expires_at, required_revision and optional password. Only approved workers may receive a password for an explicit connect |
-| result | Agent | reply_to names the command. phase is accepted, succeeded, failed or expired |
+| status | Agent | vpn, installed, active and rejected every ten seconds and on transitions. A non-null rejected revision signals a failed installation |
+| command | Master | action, expires_at, required_revision and password for connect. Only approved workers advertising headless support receive connect requests |
+| result | Agent | reply_to names the command. phase is accepted, succeeded, failed or expired. Failures may include a fixed reason code |
 | shutdown | Agent | Best-effort notification before exit |
 
 ## Ordering and recovery

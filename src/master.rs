@@ -96,13 +96,14 @@ async fn peer(app: Shared, stream: TcpStream, acceptor: TlsAcceptor) -> Result<(
         };
         let mut ws = accept_hdr_async_with_config(tls, check, Some(config)).await?;
         let hello = ws.next().await.context("missing hello")??;
-        let Frame::Hello { os, .. } = Packet::parse(hello.to_text()?)?.frame else {
+        let Frame::Hello { os, headless, .. } = Packet::parse(hello.to_text()?)?.frame else {
             anyhow::bail!("missing hello")
         };
         let (tx, rx) = mpsc::channel(16);
         let g = id();
         let s = Session {
             generation: g.clone(),
+            headless,
             tx,
             last: Instant::now(),
         };

@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, io, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::UnixStream,
     process::Command,
     time::{sleep, timeout},
 };
@@ -157,78 +157,99 @@ struct Pending {
     action: Action,
     expires: i64,
     revision: i64,
-    config: Option<Zeroizing<String>>,
 }
-impl Pending {
-    fn take_login(&mut self) -> Option<Zeroizing<String>> {
-        if self.expires <= now() {
-            None
-        } else {
-            self.config.take()
+
+// Never log or forward output from the VPN client. Only bounded, known
+// diagnostics are mapped to user-facing errors.
+fn classify(stderr: &[u8]) -> Failure {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("no attached tty") || text.contains("no tty") {
+        Failure::Interactive
+    } else if text.contains("certificate verify failed")
+        || text.contains("invalid peer certificate")
+        || text.contains("unknownissuer")
+    {
+        Failure::Certificate
+    } else if [
+        "connection refused",
+        "connection timed out",
+        "failed to lookup",
+        "dns error",
+    ]
+    .iter()
+    .any(|e| text.contains(e))
+    {
+        Failure::Gateway
+    } else {
+        Failure::ClientExited
+    }
+}
+
+fn snxctl() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("snxctl");
+        if sibling.is_file() {
+            return sibling;
         }
     }
-}
-async fn handle_login(mut socket: UnixStream, config: Option<Zeroizing<String>>) -> Result<()> {
-    if let Some(config) = config {
-        socket.write_all(config.as_bytes()).await?;
+    for path in [
+        "/usr/local/bin/snxctl",
+        "/opt/homebrew/bin/snxctl",
+        "/usr/bin/snxctl",
+    ] {
+        if Path::new(path).is_file() {
+            return path.into();
+        }
     }
-    socket.shutdown().await?;
+    "snxctl".into()
+}
+
+type ClientTask = std::pin::Pin<Box<dyn Future<Output = Result<(), Failure>> + Send>>;
+
+/// Feed the profile through an anonymous pipe. Nothing is placed on the
+/// command line, in the environment or in a worker-side credential file.
+async fn start_client(
+    binary: std::path::PathBuf,
+    mut config: Zeroizing<String>,
+    password: Zeroizing<String>,
+) -> Result<(), Failure> {
+    use std::process::Stdio;
+    config.push_str("password=");
+    STANDARD.encode_string(password.as_bytes(), &mut config);
+    config.push('\n');
+    drop(password);
+    let mut child = Command::new(binary)
+        .args(["--config-file", "/dev/stdin", "connect"])
+        .env("LC_ALL", "C")
+        .env("LANG", "en_US.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Failure::ClientUnavailable)?;
+    let mut input = child.stdin.take().ok_or(Failure::ClientUnavailable)?;
+    let mut errors = child.stderr.take().ok_or(Failure::ClientUnavailable)?;
+    let send = async move {
+        let result = input.write_all(config.as_bytes()).await;
+        drop(input);
+        result
+    };
+    let drain = async move {
+        let mut sample = Zeroizing::new(Vec::new());
+        (&mut errors).take(8192).read_to_end(&mut sample).await?;
+        tokio::io::copy(&mut errors, &mut tokio::io::sink()).await?;
+        Ok::<_, io::Error>(sample)
+    };
+    let (sent, output, status) = tokio::join!(send, drain, child.wait());
+    let errors = output.map_err(|_| Failure::ClientExited)?;
+    if sent.is_err() || !status.is_ok_and(|s| s.success()) {
+        return Err(classify(&errors));
+    }
     Ok(())
 }
 
-/// Pass the configuration through a private named pipe so snxctl keeps
-/// its terminal for MFA. No password is written to the profile on disk.
-pub async fn login() -> Result<()> {
-    let mut s = UnixStream::connect("login.sock").await?;
-    let mut config = Zeroizing::new(Vec::new());
-    s.read_to_end(&mut config).await?;
-    ensure!(!config.is_empty(), "no pending connect request");
-    let path = format!("login-{}.fifo", id());
-    ensure!(
-        Command::new("mkfifo")
-            .args(["-m", "600", &path])
-            .status()
-            .await?
-            .success(),
-        "mkfifo failed"
-    );
-    let result = async {
-        // Noninteractive SSH shells often omit ~/.local/bin from PATH.
-        let sibling = std::env::current_exe()?.with_file_name("snxctl");
-        let binary = if sibling.is_file() {
-            sibling.as_path()
-        } else {
-            Path::new("snxctl")
-        };
-        let mut child = Command::new(binary)
-            .args(["--config-file", &path, "connect"])
-            .kill_on_drop(true)
-            .spawn()?;
-        timeout(Duration::from_secs(8), async {
-            let mut pipe = loop {
-                match tokio::net::unix::pipe::OpenOptions::new().open_sender(&path) {
-                    Ok(p) => break p,
-                    Err(e) if e.raw_os_error() == Some(6) => {
-                        ensure!(child.try_wait()?.is_none(), "snxctl exited");
-                        sleep(Duration::from_millis(30)).await;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            };
-            pipe.write_all(&config).await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        drop(config);
-        ensure!(child.wait().await?.success(), "snxctl failed");
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    fs::remove_file(path)?;
-    result
-}
-
-async fn session(listener: &UnixListener) -> Result<()> {
+async fn session() -> Result<()> {
     let host: Ipv4Addr = fs::read_to_string("master")?.trim().parse()?;
     let (chain, key) = crypto::pair("agent")?;
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::provider()))
@@ -254,6 +275,7 @@ async fn session(listener: &UnixListener) -> Result<()> {
             Packet::new(Frame::Hello {
                 os: std::env::consts::OS.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
+                headless: true,
             })
             .message()?,
         )
@@ -275,6 +297,8 @@ async fn session(listener: &UnixListener) -> Result<()> {
     let mut active = None;
     let mut rejected = None;
     let mut pending: Option<Pending> = None;
+    let mut client: Option<ClientTask> = None;
+    let mut exited_at: Option<std::time::Instant> = None;
     let mut last = None;
     let mut sent = std::time::Instant::now();
     let mut ticks = tokio::time::interval(Duration::from_secs(2));
@@ -286,6 +310,7 @@ async fn session(listener: &UnixListener) -> Result<()> {
         tokio::select! {
             _=term.recv()=>{
                 let _=timeout(Duration::from_secs(1),socket.send(Packet::new(Frame::Shutdown).message()?)).await;
+                drop(client);
                 std::process::exit(0);
             },
             _=ticks.tick()=>{
@@ -295,16 +320,28 @@ async fn session(listener: &UnixListener) -> Result<()> {
                 if vpn==Vpn::Disconnected{active=None;}
                 if let Some(cmd)=pending.as_ref(){
                     let success=match cmd.action{
-                        Action::Connect=>vpn==Vpn::Connected && cmd.config.is_none(),
+                        Action::Connect=>vpn==Vpn::Connected && client.is_none(),
                         Action::Disconnect=>vpn==Vpn::Disconnected
                     };
-                    if success||now()>=cmd.expires{
-                        if success&&cmd.action==Action::Connect{active=Some(cmd.revision);}
-                        outgoing.push(Packet::result(cmd.id,if success{Phase::Succeeded}else{Phase::Expired}));
+                    let ended_without_tunnel=exited_at.is_some_and(|t|t.elapsed().as_secs()>=4)
+                        && vpn==Vpn::Disconnected;
+                    if success || ended_without_tunnel || now()>=cmd.expires {
+                        let result=if success{
+                            if cmd.action==Action::Connect{active=Some(cmd.revision);}
+                            Packet::result(cmd.id,Phase::Succeeded)
+                        }else if ended_without_tunnel{
+                            Packet::failed(cmd.id,Failure::ClientExited)
+                        }else{
+                            Packet::result(cmd.id,Phase::Expired)
+                        };
+                        outgoing.push(result);
+                        client=None;
                         pending=None;
+                        exited_at=None;
                     }
                 }
-                let report=Report{vpn,installed:installed.as_ref().map(|s|s.revision),active,rejected,pending_login:pending.as_ref().is_some_and(|p|p.config.is_some())};
+                let vpn=if client.is_some() && vpn==Vpn::Disconnected {Vpn::Connecting} else {vpn};
+                let report=Report{vpn,installed:installed.as_ref().map(|s|s.revision),active,rejected};
                 if sent.elapsed().as_secs()>=HEARTBEAT||last.as_ref()!=Some(&report){
                     sent=std::time::Instant::now();
                     last=Some(report.clone());
@@ -313,10 +350,18 @@ async fn session(listener: &UnixListener) -> Result<()> {
                     timeout(Duration::from_secs(5),socket.send(Message::Ping(Default::default()))).await??;
                 }
             }
-            accepted=listener.accept()=>{
-                let (s,_)=accepted?;
-                let config=pending.as_mut().and_then(Pending::take_login);
-                let _=timeout(Duration::from_secs(2),handle_login(s,config)).await;
+            outcome=async{client.as_mut().unwrap().await}, if client.is_some()=>{
+                client=None;
+                match outcome {
+                    Ok(()) => exited_at=Some(std::time::Instant::now()),
+                    Err(failure) => if let Some(cmd)=pending.take(){
+                        outgoing.push(Packet::failed(cmd.id,failure));
+                    }
+                }
+                // A zero exit code alone is not proof of a tunnel.
+                // Ask the daemon for the actual state before reporting success.
+                ticks.reset_immediately();
+                last=None;
             }
             msg=socket.next()=>{
                 let raw=match msg.context("closed")??{
@@ -331,9 +376,6 @@ async fn session(listener: &UnixListener) -> Result<()> {
                         if installed.as_ref().is_none_or(|old|s.revision>=old.revision){
                             if install(&s).is_ok(){
                                 rejected=None;
-                                if pending.as_ref().is_some_and(|c|c.config.is_some()&&c.revision!=s.revision){
-                                    outgoing.push(Packet::result(pending.take().unwrap().id,Phase::Failed));
-                                }
                                 installed=Some(s);
                             }else{rejected=Some(s.revision);}
                             last=None;
@@ -348,7 +390,7 @@ async fn session(listener: &UnixListener) -> Result<()> {
                             match action{
                                 Action::Disconnect=>{
                                     if rpc("Disconnect").await.is_ok_and(|v|v=="Ok"||decode(&v)==Vpn::Disconnected){
-                                        pending=Some(Pending{id:p.id,action,expires:expires_at,revision:required_revision,config:None});
+                                        pending=Some(Pending{id:p.id,action,expires:expires_at,revision:required_revision});
                                         phase=Phase::Accepted;
                                     }
                                 }
@@ -356,19 +398,22 @@ async fn session(listener: &UnixListener) -> Result<()> {
                                     if let Some(snapshot)=&installed
                                         && snapshot.revision==required_revision && rejected.is_none()
                                         && observe().await==Vpn::Disconnected
-                                        && let Ok(cfg)=profile(&snapshot.settings){
-                                        let mut cfg=Zeroizing::new(cfg);
-                                        if let Some(pass)=password{
-                                            let pass=Zeroizing::new(pass);
-                                            cfg.push_str("password=");STANDARD.encode_string(pass.as_bytes(),&mut cfg);cfg.push('\n');
+                                        && let Some(pass)=password.filter(|p|!p.is_empty()){
+                                        let pass=Zeroizing::new(pass);
+                                        match profile(&snapshot.settings){
+                                            Ok(cfg)=>{
+                                                client=Some(Box::pin(start_client(snxctl(),Zeroizing::new(cfg),pass)));
+                                                pending=Some(Pending{id:p.id,action,expires:expires_at,revision:required_revision});
+                                                phase=Phase::Accepted;
+                                            }
+                                            Err(_)=>outgoing.push(Packet::failed(p.id,Failure::Profile)),
                                         }
-                                        pending=Some(Pending{id:p.id,action,expires:expires_at,revision:required_revision,config:Some(cfg)});
-                                        phase=Phase::Accepted;
                                     }
                                 }
                             }
                         }
-                        outgoing.push(Packet::result(p.id,phase));last=None;
+                        if outgoing.is_empty(){outgoing.push(Packet::result(p.id,phase));}
+                        last=None;
                     }
                     _=>bail!("unexpected packet"),
                 }
@@ -389,11 +434,11 @@ pub async fn run() -> Result<()> {
     if Path::new("login.sock").exists() {
         fs::remove_file("login.sock")?;
     }
-    let listener = UnixListener::bind("login.sock")?;
+
     let mut wait = 1;
     loop {
         let start = std::time::Instant::now();
-        if session(&listener).await.is_err() {
+        if session().await.is_err() {
             eprintln!("Management session lost; retrying");
         }
         if start.elapsed().as_secs() > TIMEOUT {
@@ -413,4 +458,38 @@ fn statuses() {
         assert_eq!(decode(&serde_json::json!({"ConnectionStatus":reply})), vpn);
     }
     assert_eq!(decode(&Value::Null), Vpn::Unknown);
+}
+
+#[tokio::test]
+async fn noninteractive_connect_uses_stdin_and_classifies_mfa() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(id());
+    fs::create_dir(&dir).unwrap();
+    let client = dir.join("snxctl");
+    fs::write(
+        &client,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 3
+test "$1" = --config-file
+test "$2" = /dev/stdin
+test "$3" = connect
+test ! -t 0
+test "$(cat "$2")" = "server-name=vpn.invalid
+password=dGVzdA=="
+echo 'No attached TTY to get user input' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = start_client(
+        client.clone(),
+        Zeroizing::new("server-name=vpn.invalid\n".into()),
+        Zeroizing::new("test".into()),
+    )
+    .await;
+    fs::remove_file(client).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert_eq!(result, Err(Failure::Interactive));
 }

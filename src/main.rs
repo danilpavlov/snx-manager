@@ -44,8 +44,6 @@ enum Cmd {
         host: String,
     },
     Agent,
-    /// Complete a pending Connect request in a local terminal.
-    Login,
     /// Set or rotate the shared VPN password.
     Password,
     /// Local admin command, e.g. "status", "add pi", "config all transport udp".
@@ -96,7 +94,6 @@ async fn main() -> Result<()> {
         } => master::run(owner, enroll, listen, token_file).await?,
         Cmd::Enroll { host } => agent::enroll(&host).await?,
         Cmd::Agent => agent::run().await?,
-        Cmd::Login => agent::login().await?,
         action => {
             let ctl = match action {
                 Cmd::Admin { words } => Control::Admin(words.join(" ")),

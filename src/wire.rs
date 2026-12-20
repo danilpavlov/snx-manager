@@ -140,13 +140,38 @@ impl Phase {
     }
 }
 
+/// Only fixed descriptions may appear in Telegram or the command log.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Interactive,
+    Certificate,
+    ClientUnavailable,
+    Gateway,
+    Profile,
+    ClientExited,
+}
+impl Failure {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Interactive => {
+                "The VPN requires interactive authentication. This profile cannot finish unattended."
+            }
+            Self::Certificate => "Gateway certificate verification failed. Check the trusted CA.",
+            Self::ClientUnavailable => "Could not start snxctl on the worker.",
+            Self::Gateway => "VPN gateway unreachable.",
+            Self::Profile => "The worker could not load its VPN profile.",
+            Self::ClientExited => "snxctl exited without establishing a tunnel.",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Report {
     pub vpn: Vpn,
     pub installed: Option<i64>,
     pub active: Option<i64>,
     pub rejected: Option<i64>,
-    pub pending_login: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", content = "body", rename_all = "snake_case")]
@@ -154,6 +179,8 @@ pub enum Frame {
     Hello {
         os: String,
         version: String,
+        #[serde(default)]
+        headless: bool,
     },
     Welcome {
         heartbeat_seconds: u64,
@@ -169,6 +196,8 @@ pub enum Frame {
     },
     Result {
         phase: Phase,
+        #[serde(default)]
+        reason: Option<Failure>,
     },
     Shutdown,
 }
@@ -192,7 +221,19 @@ impl Packet {
     pub fn result(reply: Uuid, phase: Phase) -> Self {
         Self {
             reply_to: Some(reply),
-            ..Self::new(Frame::Result { phase })
+            ..Self::new(Frame::Result {
+                phase,
+                reason: None,
+            })
+        }
+    }
+    pub fn failed(reply: Uuid, reason: Failure) -> Self {
+        Self {
+            reply_to: Some(reply),
+            ..Self::new(Frame::Result {
+                phase: Phase::Failed,
+                reason: Some(reason),
+            })
         }
     }
     pub fn parse(raw: &str) -> Result<Self> {

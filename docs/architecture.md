@@ -31,7 +31,7 @@ Set the sole owner ID through deployment configuration as a 64-bit integer. Chec
 
 The local CLI prompts without echo for the shared VPN password. Keep the encryption key outside the database in a separately mounted secret. Use an established authenticated encryption library, version keys and test backup recovery. Never include passwords in command arguments, configuration snapshots, chat, logs or event payloads. Compromise of the running master remains a risk for every worker. See [OWASP Secrets Management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
-**Open requirement.** The operator requested Indeed Key OTP delivery in Telegram. This design covers MFA status only. Login uses the local snxctl terminal. The requested code relay remains outside the implementation.
+**Open requirement.** The operator requested Indeed Key OTP delivery in Telegram. This design covers MFA status only. Telegram confirmation starts snxctl directly on the worker. The master must have the shared password and approve the worker certificate. Interactive factors cannot be completed by the unattended client. The requested code relay remains outside the implementation.
 
 ## Configuration semantics
 
