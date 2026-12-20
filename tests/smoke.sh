@@ -30,7 +30,7 @@ if enroll reuse 2>/dev/null; then echo "Enrollment token replayed"; exit 1; fi
 agent=$!
 await_status(){
   for i in {1..40}; do
-    if control status | grep -qF "$1"; then return; fi
+    if control status 2>/dev/null | grep -qF "$1"; then return; fi
     sleep .25
   done
   control status
@@ -48,5 +48,25 @@ kill "$agent"
 wait "$agent"
 agent=
 await_status 'shutdown'
+"$bin" --state "$root/worker" agent 2>"$root/retry.log" &
+agent=$!
+await_status 'online'
+kill "$server"
+wait "$server" || true
+server=
+for i in {1..40}; do grep -q 'retrying' "$root/retry.log" && break; sleep .1; done
+grep -q 'retrying' "$root/retry.log"
+kill "$agent"
+for i in {1..20}; do kill -0 "$agent" 2>/dev/null || break; sleep .1; done
+if kill -0 "$agent" 2>/dev/null; then
+  kill -KILL "$agent"
+  echo "Agent ignored termination during reconnect"
+  exit 1
+fi
+wait "$agent"
+agent=
+"$bin" server --owner 10000 --enroll 127.0.0.1:9443 --listen 127.0.0.1:9444 &
+server=$!
+await_status 'checking'
 control revoke worker
 echo "Enrollment, mutual TLS, configuration, rejection, recovery, shutdown and revocation passed."

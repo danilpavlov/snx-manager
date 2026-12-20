@@ -249,7 +249,10 @@ async fn start_client(
     Ok(())
 }
 
-async fn session() -> Result<()> {
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn handshake() -> Result<Socket> {
     let host: Ipv4Addr = fs::read_to_string("master")?.trim().parse()?;
     let (chain, key) = crypto::pair("agent")?;
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::provider()))
@@ -290,6 +293,14 @@ async fn session() -> Result<()> {
         ),
         "no welcome"
     );
+    Ok(socket)
+}
+
+async fn session(term: &mut tokio::signal::unix::Signal) -> Result<()> {
+    let mut socket = tokio::select! {
+        _=term.recv()=>return Ok(()),
+        result=handshake()=>result?,
+    };
     eprintln!("Management session established");
     let mut installed: Option<Snapshot> = fs::read("installed.json")
         .ok()
@@ -302,7 +313,6 @@ async fn session() -> Result<()> {
     let mut last = None;
     let mut sent = std::time::Instant::now();
     let mut ticks = tokio::time::interval(Duration::from_secs(2));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut pong = std::time::Instant::now();
     let mut recent = std::collections::HashMap::new();
     loop {
@@ -310,8 +320,7 @@ async fn session() -> Result<()> {
         tokio::select! {
             _=term.recv()=>{
                 let _=timeout(Duration::from_secs(1),socket.send(Packet::new(Frame::Shutdown).message()?)).await;
-                drop(client);
-                std::process::exit(0);
+                return Ok(());
             },
             _=ticks.tick()=>{
                 ensure!(pong.elapsed().as_secs()<TIMEOUT,"heartbeat timeout");
@@ -435,16 +444,24 @@ pub async fn run() -> Result<()> {
         fs::remove_file("login.sock")?;
     }
 
+    // A restart can overlap a management reconnect. Keep the same signal
+    // receiver for the handshake, established session and retry delay.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut wait = 1;
     loop {
         let start = std::time::Instant::now();
-        if session().await.is_err() {
-            eprintln!("Management session lost; retrying");
+        if session(&mut term).await.is_ok() {
+            return Ok(());
         }
+        eprintln!("Management session lost; retrying");
         if start.elapsed().as_secs() > TIMEOUT {
             wait = 1;
         }
-        sleep(Duration::from_secs(wait) + Duration::from_millis(crypto::random()[0] as u64)).await;
+        let delay = Duration::from_secs(wait) + Duration::from_millis(crypto::random()[0] as u64);
+        tokio::select! {
+            _=term.recv()=>return Ok(()),
+            _=sleep(delay)=>{},
+        }
         wait = (wait * 2).min(60);
     }
 }
