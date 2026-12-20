@@ -1,0 +1,12 @@
+[Unit]
+Description=Local snx-rs command daemon for SNX Manager
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/sudo -n /usr/local/bin/snx-rs -m command -l off
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

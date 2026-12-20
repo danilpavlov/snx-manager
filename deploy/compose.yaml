@@ -1,0 +1,25 @@
+name: snx-manager
+services:
+  master:
+    build: .
+    user: "${SNX_UID:-1000}:${SNX_GID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    environment:
+      SNX_OWNER: ${SNX_OWNER:?Set Telegram owner ID}
+      SNX_STATE: /data
+      SNX_VAULT_KEY_FILE: /run/secrets/vault.key
+      SNX_TOKEN_FILE: /run/secrets/bot.token
+    volumes:
+      - ./state:/data
+      - ./secrets:/run/secrets:ro
+    ports:
+      - "${SNX_BIND:?Set LAN address}:9443:9443"
+      - "${SNX_BIND:?Set LAN address}:9444:9444"
+    healthcheck:
+      test: ["CMD", "snx-manager", "admin", "status"]
+      interval: 20s
+      timeout: 5s
+      retries: 3

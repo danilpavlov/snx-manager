@@ -32,3 +32,13 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/target/
+/state/
+*.pem
+*.key
+*.sqlite*
+/deploy/secrets/
+/deploy/state/
+/deploy/snx-manager
+*.token

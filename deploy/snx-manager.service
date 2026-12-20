@@ -1,0 +1,15 @@
+[Unit]
+Description=SNX Manager worker
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/snx-manager agent
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target
